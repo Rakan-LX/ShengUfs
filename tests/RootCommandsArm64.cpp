@@ -48,6 +48,7 @@ static IOReturn recordTransport(IOReturn result,uint32_t ocs) {
 }
 // Polling port: no completion interrupt.
 static uint32_t hostCompletionCount(unsigned) { return 0; }
+static void hostBusHold() {}
 static bool hostInterruptMode() { return false; }
 static void hostWaitCompletion(unsigned, uint32_t, uint64_t) { IODelay(2); }
 static void hostWaitDone(uint64_t) {}

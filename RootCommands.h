@@ -110,6 +110,7 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (gHost.poisoned) return kIOReturnNotReady;
+  hostBusHold ();
   if (read32 (gHost.hc, 0x58) & slot.bit) {
     if (quarantine) {
       gHost.poisoned = true;

@@ -28,6 +28,8 @@ extern const uint8_t verified_root_key[];
 #include <IOKit/IOBSD.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <kern/thread_call.h>
+#include <IOKit/IOLocks.h>
 extern "C" {
 #include <kern/ast.h>   // ast_pending: no C linkage block of its own
 }
@@ -1093,6 +1095,7 @@ static bool hostInterruptMode (void);
 static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started);
 static void hostWaitDone (uint64_t started);
 static uint64_t hostDmaAddress (const void *va);
+static void hostBusHold (void);
 #include "RootCommands.h"
 
 // ---- Completion interrupt ------------------------------------------------------------------------------------------
@@ -1396,6 +1399,73 @@ static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide
   return usable;
 }
 
+// ---- Bus votes ------------------------------------------------------------------------------------------------------
+// As ufs-qcom.c: ufs_qcom_set_bus_vote casts the interconnect votes before the clocks come on for a request, and takes them back once
+// no request ran for UFS_QCOM_CLK_GATING_DELAY_MS_PERF. The link is in hibern8 by then (Auto-Hibern8). The board supplies the votes;
+// without native_ufs_bus_vote they are left as they are.
+extern "C" int native_ufs_bus_vote (int on) __attribute__((weak_import));
+constexpr uint64_t kBusIdleNs = 50000000;
+static volatile uint64_t gBusLastAbs = 0;
+static volatile uint32_t gBusOn = 1;
+static IOLock *gBusLock = nullptr;
+static thread_call_t gBusCall = nullptr;
+extern "C" volatile uint32_t native_ufs_bus_votes[2] = {};   // on, off
+
+static void hostBusArm (uint64_t ns)
+{
+  uint64_t deadline = 0;
+  nanoseconds_to_absolutetime (ns, &deadline);
+  thread_call_enter_delayed (gBusCall, mach_absolute_time () + deadline);
+}
+
+static bool hostBusIdle (void)
+{
+  uint64_t ns = 0;
+  const uint64_t last = __atomic_load_n (&gBusLastAbs, __ATOMIC_SEQ_CST), now = mach_absolute_time ();
+  if (now > last) absolutetime_to_nanoseconds (now - last, &ns);
+  return ns >= kBusIdleNs && !(read32 (gHost.hc, 0x58) & __atomic_load_n (&gOutstanding, __ATOMIC_SEQ_CST));
+}
+
+static void hostBusRelease (thread_call_param_t, thread_call_param_t)
+{
+  if (!hostBusIdle ()) { hostBusArm (kBusIdleNs); return; }
+  IOLockLock (gBusLock);
+  __atomic_store_n (&gBusOn, 0U, __ATOMIC_SEQ_CST);
+  // A command that came meanwhile saw the votes on, or waits for the lock and casts them again.
+  const bool off = hostBusIdle () && native_ufs_bus_vote (0) == 0;
+  if (off) native_ufs_bus_votes[1] = native_ufs_bus_votes[1] + 1;
+  else __atomic_store_n (&gBusOn, 1U, __ATOMIC_SEQ_CST);
+  IOLockUnlock (gBusLock);
+  if (!off) hostBusArm (20 * kBusIdleNs);
+}
+
+static void hostBusHold (void)
+{
+  if (!gBusCall) return;
+  __atomic_store_n (&gBusLastAbs, mach_absolute_time (), __ATOMIC_SEQ_CST);
+  if (__atomic_load_n (&gBusOn, __ATOMIC_SEQ_CST) || gHostPanic || !preemption_enabled ()) return;
+  IOLockLock (gBusLock);
+  const bool cast = !__atomic_load_n (&gBusOn, __ATOMIC_SEQ_CST);
+  if (cast) {
+    (void) native_ufs_bus_vote (1);
+    native_ufs_bus_votes[0] = native_ufs_bus_votes[0] + 1;
+    __atomic_store_n (&gBusOn, 1U, __ATOMIC_SEQ_CST);
+  }
+  IOLockUnlock (gBusLock);
+  if (cast) hostBusArm (kBusIdleNs);
+}
+
+static void hostEnableBusVotes (void)
+{
+  if (gBusCall || !&native_ufs_bus_vote) return;
+  gBusLock = IOLockAlloc ();
+  thread_call_t call = gBusLock ? thread_call_allocate_with_options (hostBusRelease, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                                     THREAD_CALL_OPTIONS_ONCE) : nullptr;
+  if (!call) return;
+  gBusCall = call;
+  hostBusArm (20 * kBusIdleNs);
+}
+
 static void hostEnableInterrupt (void)
 {
   if (gIrqMode || !&armcpu_spi_attach || !&armcpu_spi_mask) return;
@@ -1407,6 +1477,7 @@ static void hostEnableInterrupt (void)
   if (armcpu_spi_mask (kUfsIrq, false) != kIOReturnSuccess) { hostWrite (0x24, 0); return; }
   gIrqMode = true;
   native_ufs_irq_mode = 1;
+  hostEnableBusVotes ();
 }
 
 // T2: UFSHCI Auto-Hibern8 (AHIT reg 0x18). Hardware enters/exits HIBERN8 transparently on idle/doorbell
